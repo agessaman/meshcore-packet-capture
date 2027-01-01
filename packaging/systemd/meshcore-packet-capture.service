@@ -1,3 +1,10 @@
+# Shared defaults with src/meshcore_packet_capture/systemd.py and
+# nix/nixos-module.nix are checked against tests/systemd_shared.json.
+# User units need home/XDG access and use the user manager's targets.
+# Extra restrictions on kernel tunables, hostname and system calls apply
+# only to user units pending serial and BLE testing on system services.
+# NixOS supplies its own account and paths. Only this installer uses the
+# system config.d layout expected by the BLE post-stop helper.
 [Unit]
 Description=MeshCore Packet Capture
 After=time-sync.target network-online.target bluetooth.target

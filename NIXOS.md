@@ -2,6 +2,8 @@
 
 This project includes a NixOS service module that allows you to run MeshCore Packet Capture as a systemd service on NixOS.
 
+If the radio is unavailable at startup and capture exits, systemd retries after 10 seconds. An explicit `systemctl stop` still keeps the service stopped.
+
 ## Quick Start
 
 ### Recommended Configuration (Let'sMesh Analyzer)

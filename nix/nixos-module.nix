@@ -462,16 +462,19 @@
       systemd.services.meshcore-packet-capture = {
         description = "MeshCore Packet Capture Service";
         wantedBy = ["multi-user.target"];
-        after = ["network.target" "bluetooth.target"];
+        after = ["network-online.target" "time-sync.target" "bluetooth.target"];
+        wants = ["network-online.target" "time-sync.target"];
+        path = [pkgs.bluez];
 
         serviceConfig = {
-          Type = "simple";
+          Type = "exec";
           User = cfg.user;
           Group = cfg.group;
           WorkingDirectory = cfg.dataDir;
           ExecStart = "${cfg.package}/bin/meshcore-packet-capture";
-          Restart = "on-failure";
-          RestartSec = "10s";
+          # Capture can exit cleanly when the radio is unavailable at startup.
+          Restart = "always";
+          RestartSec = 10;
           StandardOutput = "journal";
           StandardError = "journal";
           
@@ -479,6 +482,7 @@
           Environment = buildEnvVars;
           
           # Security settings
+          NoNewPrivileges = true;
           PrivateTmp = true;
           ProtectSystem = "strict";
           ProtectHome = true;

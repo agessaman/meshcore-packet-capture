@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import configparser
 import json
 import logging
 import os
@@ -20,12 +21,39 @@ from meshcore_packet_capture.systemd import render_user_unit, unescape_working_d
 
 
 ROOT = Path(__file__).resolve().parents[1]
+PACKAGED_UNIT = ROOT / 'packaging/systemd/meshcore-packet-capture.service'
+SHARED = json.loads(Path(__file__).with_name('systemd_shared.json').read_text())
 
 
 def _args(**kwargs):
     values = dict(config_files=None, output=None, verbose=False, debug=False,
                   no_mqtt=False, neighbors_now=False, neighbors_exit=False)
     return argparse.Namespace(**(values | kwargs))
+
+
+def _unit_settings(text):
+    # Environment can repeat, and systemd specifiers such as %h are literal here.
+    settings = configparser.ConfigParser(interpolation=None, strict=False, delimiters=('=',))
+    settings.optionxform = str
+    settings.read_string(text)
+    return settings
+
+
+@pytest.mark.parametrize('variant,directive,expected', [
+    (variant, key, value)
+    for variant, settings in [('user', SHARED['all']), ('packaged', SHARED['all'] | SHARED['system'])]
+    for key, value in settings.items()
+])
+def test_shared_service_settings(variant, directive, expected):
+    text = render_user_unit(_args()) if variant == 'user' else PACKAGED_UNIT.read_text()
+    value = str(expected).lower() if isinstance(expected, bool) else str(expected)
+    assert _unit_settings(text)['Service'][directive] == value
+
+
+@pytest.mark.parametrize('directive', ['After', 'Wants'])
+def test_packaged_startup_targets(directive):
+    targets = _unit_settings(PACKAGED_UNIT.read_text())['Unit'][directive].split()
+    assert set(SHARED[directive.lower()]).issubset(targets)
 
 
 def _environment(unit):
@@ -87,19 +115,13 @@ def test_user_unit_sandbox_keeps_home_and_devices():
     unit = render_user_unit(_args())
     for line in (
         'UMask=0077',
-        'NoNewPrivileges=true',
-        'PrivateTmp=true',
         'ProtectKernelTunables=true',
-        'ProtectKernelModules=true',
-        'ProtectKernelLogs=true',
         'ProtectControlGroups=true',
-        'ProtectClock=true',
         'ProtectHostname=true',
         'RestrictSUIDSGID=true',
         'LockPersonality=true',
         'RestrictRealtime=true',
         'RemoveIPC=true',
-        'CapabilityBoundingSet=',
         'SystemCallArchitectures=native',
     ):
         assert line in unit.splitlines()
@@ -109,6 +131,14 @@ def test_user_unit_sandbox_keeps_home_and_devices():
                       'MemoryDenyWriteExecute=', 'SystemCallFilter=',
                       'BindPaths=', 'BindReadOnlyPaths='):
         assert forbidden not in unit
+
+
+@pytest.mark.parametrize('directive', [
+    'CapabilityBoundingSet', 'ProtectKernelModules', 'ProtectKernelLogs', 'ProtectClock',
+])
+def test_user_unit_does_not_require_capability_drops(directive):
+    settings = _unit_settings(render_user_unit(_args()))
+    assert directive not in settings['Service']
 
 
 @pytest.mark.parametrize('variable', ['PACKETCAPTURE_CONFIG_DIR', 'MESHCORE_PACKETCAPTURE_ENV_DIR',
@@ -298,14 +328,36 @@ def test_checkout_unit_keeps_legacy_state_path(tmp_path, monkeypatch):
     assert capture._load_neighbors_state() == previous['last_neighbors_publish']
 
 
-@pytest.mark.skipif(shutil.which('systemd-analyze') is None, reason='systemd-analyze is not installed')
-def test_systemd_analyze_accepts_special_executable_paths(tmp_path, monkeypatch):
+@pytest.fixture
+def systemd_analyze():
+    executable = shutil.which('systemd-analyze')
+    if executable is None:
+        if sys.platform == 'linux' and os.environ.get('CI'):
+            pytest.fail('systemd-analyze is required in Linux CI')
+        pytest.skip('systemd-analyze is not installed')
+    return executable
+
+
+def test_systemd_analyze_accepts_packaged_unit(tmp_path, systemd_analyze):
+    for name in ('venv/bin/python3', 'ble-disconnect.sh'):
+        stub = tmp_path / name
+        stub.parent.mkdir(parents=True, exist_ok=True)
+        stub.write_text('#!/bin/sh\nexit 0\n')
+        stub.chmod(0o755)
+    unit = tmp_path / PACKAGED_UNIT.name
+    unit.write_text(PACKAGED_UNIT.read_text().replace('/opt/meshcore-packet-capture', str(tmp_path)))
+    result = subprocess.run([systemd_analyze, 'verify', str(unit)],
+                            capture_output=True, text=True, timeout=15)
+    assert result.returncode == 0, result.stderr
+
+
+def test_systemd_analyze_accepts_special_executable_paths(tmp_path, monkeypatch, systemd_analyze):
     python = tmp_path / 'foo=bar with spaces %n $HOME "quote" back\\slash' / 'python'
     python.parent.mkdir()
     python.symlink_to(sys.executable)
     monkeypatch.setattr(sys, 'executable', str(python))
     unit = tmp_path / 'probe.service'
     unit.write_text(render_user_unit(_args(config_files=['config with %n $HOME.toml'])))
-    result = subprocess.run(['systemd-analyze', '--user', 'verify', str(unit)],
+    result = subprocess.run([systemd_analyze, '--user', 'verify', str(unit)],
                             capture_output=True, text=True, timeout=15)
     assert result.returncode == 0, result.stderr

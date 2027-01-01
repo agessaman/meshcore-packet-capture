@@ -7,6 +7,7 @@ import json
 import os
 import platform
 import pwd
+import re
 import shutil
 import subprocess
 from datetime import datetime, timezone
@@ -859,6 +860,35 @@ def check_service_health(service_type: str) -> None:
 # Service installation
 # ---------------------------------------------------------------------------
 
+_SYSTEMD_DIR = Path("/etc/systemd/system")
+_SYSTEMD_UNIT = "meshcore-packet-capture.service"
+_BLE_HELPER = "ble-disconnect.sh"
+_LAUNCHD_PLIST = "com.meshcore.meshcore_packet_capture.plist"
+
+
+def stage_service_files(repo_dir: str, tmp_dir: str) -> None:
+    """Require both systemd files from this archive before changing the installation."""
+    repo = Path(repo_dir)
+    for name in (_SYSTEMD_UNIT, _BLE_HELPER):
+        shutil.copy2(repo / "packaging" / "systemd" / name, tmp_dir)
+
+    # launchd can still generate its own plist when a template is absent.
+    for directory in (repo / "packaging" / "systemd", repo / "packaging" / "launchd", repo):
+        plist = directory / _LAUNCHD_PLIST
+        if plist.is_file():
+            shutil.copy2(plist, tmp_dir)
+            break
+
+
+def install_service_files(tmp_dir: str, install_dir: str) -> None:
+    staged = Path(tmp_dir)
+    for name in (_SYSTEMD_UNIT, _BLE_HELPER):
+        shutil.copy2(staged / name, install_dir)
+    (Path(install_dir) / _BLE_HELPER).chmod(0o755)
+    if (staged / _LAUNCHD_PLIST).is_file():
+        shutil.copy2(staged / _LAUNCHD_PLIST, install_dir)
+
+
 def install_systemd_service(
     install_dir: str,
     config_dir: str,
@@ -872,76 +902,26 @@ def install_systemd_service(
     print_info("Installing systemd service...")
 
     unit_file = f"{service_name}.service"
-    service_exists = False
-    service_was_enabled = False
-    service_was_running = False
-    unit_path = Path(f"/etc/systemd/system/{unit_file}")
+    unit_path = _SYSTEMD_DIR / unit_file
+    service_exists = unit_path.exists()
+    content = (Path(install_dir) / _SYSTEMD_UNIT).read_text()
+    content = re.sub(r"^User=.*$", f"User={svc_user}", content, flags=re.MULTILINE)
+    content = re.sub(r"^Group=.*$", f"Group={svc_user}", content, flags=re.MULTILINE)
 
-    if unit_path.exists():
-        service_exists = True
-        print_info("Existing service detected - will update")
+    service_was_running = service_exists and run_cmd(
+        ["systemctl", "is-active", unit_file], check=False, capture=True,
+    ).returncode == 0
 
-        r = run_cmd(["systemctl", "is-enabled", unit_file], check=False, capture=True)
-        service_was_enabled = r.returncode == 0
-
-        r = run_cmd(["systemctl", "is-active", unit_file], check=False, capture=True)
-        if r.returncode == 0:
-            service_was_running = True
-            print_info("Stopping running service...")
-            run_cmd(["systemctl", "stop", unit_file])
-
-    # Generate unit file from template or from scratch
-    template_path = Path(install_dir) / "meshcore-packet-capture.service"
-
-    if template_path.exists():
-        content = template_path.read_text()
-        import re
-        content = re.sub(r"^User=.*$", f"User={svc_user}", content, flags=re.MULTILINE)
-        content = re.sub(r"^Group=.*$", f"Group={svc_user}", content, flags=re.MULTILINE)
-        print_info(f"Generated systemd unit from template (User={svc_user})")
-    else:
-        content = f"""[Unit]
-Description=MeshCore Packet Capture
-After=time-sync.target network-online.target bluetooth.target
-Wants=time-sync.target network-online.target
-
-[Service]
-Type=exec
-User={svc_user}
-Group={svc_user}
-WorkingDirectory={install_dir}
-ExecStart={install_dir}/venv/bin/python3 -m meshcore_packet_capture
-ExecStopPost={install_dir}/ble-disconnect.sh
-Environment="PATH=/usr/local/bin:/usr/bin:/bin"
-Restart=always
-RestartSec=10
-NoNewPrivileges=true
-PrivateTmp=true
-ProtectSystem=strict
-ProtectHome=true
-ReadWritePaths={install_dir} /var/lib/meshcore-packet-capture
-
-[Install]
-WantedBy=multi-user.target
-"""
-        print_info(f"Generated systemd unit (User={svc_user})")
-
+    # Replacing the unit leaves enablement symlinks intact. Keep the previous
+    # process running until both the write and daemon-reload have succeeded.
     print_info("Installing service file...")
-    try:
-        unit_path.write_text(content)
-    except OSError:
-        print_error("Failed to install service file")
-        return False
-
+    unit_path.write_text(content)
     run_cmd(["systemctl", "daemon-reload"])
 
     if service_exists:
-        if service_was_enabled:
-            run_cmd(["systemctl", "enable", unit_file])
-            print_success("Service re-enabled")
         if service_was_running:
             print_info("Restarting service...")
-            run_cmd(["systemctl", "start", unit_file])
+            run_cmd(["systemctl", "restart", unit_file])
             check_service_health("systemd")
         print_success("Systemd service updated")
     else:
@@ -1186,7 +1166,6 @@ def install_docker_service(ctx: InstallerContext) -> bool:
     if not user_toml.exists():
         user_toml = Path(ctx.config_dir) / "config.d" / "00-user.toml"
     if user_toml.exists():
-        import re
         match = re.search(r'^\s*ports\s*=\s*\["([^"]+)"', user_toml.read_text(), re.MULTILINE)
         if match:
             serial_device = match.group(1)

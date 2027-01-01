@@ -138,18 +138,22 @@ precedence. An explicitly set `PACKETCAPTURE_DATA_DIR` is saved in the unit and
 overrides TOML. The capture process creates the state directory when saving state.
 The working directory is the user's home, or the selected checkout when
 `MESHCORE_PACKETCAPTURE_ENV_DIR` is set. Relative XDG directory values are ignored.
-The unit uses a private `/tmp`, an owner-only umask, and restrictions that block
-kernel, clock, hostname, and capability changes. The home directory stays visible
-so the service can read configuration, run its interpreter, and create its state
-directory on first save. Serial devices and Bluetooth stay reachable.
+The unit uses a private `/tmp`, an owner-only umask, and `NoNewPrivileges=true`.
+It also requests restrictions on kernel tunables and the hostname. Sandboxing in
+user services is best-effort: systemd may skip parts of it, depending on its
+version and the system's namespace policy. The home directory stays visible so the
+service can read configuration, run its interpreter, and create its state directory
+on first save. Serial devices and Bluetooth stay reachable.
 Generated services without a checkout pass `--no-env-files`, so unrelated
 `~/.env` and `~/.env.local` cannot redirect their config or supply runtime settings.
 To use legacy env files, explicitly select their directory with
 `MESHCORE_PACKETCAPTURE_ENV_DIR` during generation.
 
-Regenerate the unit and run `systemctl --user daemon-reload` followed by a restart
-if the installed Python path or saved directory selections change. For startup
-without logging in, enable lingering with `loginctl enable-linger "$USER"`
+Regenerate the unit if the Python path or saved directories change, or if an
+older unit fails with `status=218/CAPABILITIES`. Use the generation command
+above with your original options, then run `systemctl --user daemon-reload`
+and `systemctl --user restart meshcore-packet-capture`.
+For startup without logging in, enable lingering with `loginctl enable-linger "$USER"`
 (this may require administrator authorization). Radio access still requires the
 user's normal serial-device or Bluetooth permissions.
 

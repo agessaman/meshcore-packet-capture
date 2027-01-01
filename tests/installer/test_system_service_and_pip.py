@@ -1,6 +1,7 @@
 """Focused tests for installer.system helpers."""
 from __future__ import annotations
 
+import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -16,74 +17,99 @@ class _CmdResult:
     stderr: str = ""
 
 
-def test_install_systemd_uses_template_and_rewrites_user_group(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
+UNIT = "meshcore-packet-capture.service"
+TEMPLATE = Path(__file__).resolve().parents[2] / "packaging" / "systemd" / UNIT
+
+
+@pytest.fixture
+def systemd_install(tmp_path, monkeypatch):
     install_dir = tmp_path / "install"
-    install_dir.mkdir(parents=True, exist_ok=True)
-    (install_dir / "meshcore-packet-capture.service").write_text(
-        "[Service]\n"
-        "User=olduser\n"
-        "Group=oldgroup\n"
-        "ExecStart=/opt/meshcore-packet-capture/venv/bin/python3 -m meshcore_packet_capture\n"
-    )
+    install_dir.mkdir()
+    (install_dir / UNIT).write_text(TEMPLATE.read_text())
+    unit_dir = tmp_path / "system"
+    unit_dir.mkdir()
+    monkeypatch.setattr(sysmod, "_SYSTEMD_DIR", unit_dir)
+    monkeypatch.setattr(sysmod, "prompt_yes_no", lambda *_: False)
+    calls = []
 
-    unit_dir = tmp_path / "etc" / "systemd" / "system"
-    unit_dir.mkdir(parents=True, exist_ok=True)
+    def run(cmd, **kwargs):
+        assert cmd[0] == "systemctl"
+        calls.append(cmd[1:])
+        return _CmdResult()
 
-    def _fake_path(value: str | Path) -> Path:
-        p = Path(value)
-        if str(p).startswith("/etc/systemd/system/"):
-            return unit_dir / p.name
-        return p
-
-    commands: list[list[str]] = []
-    monkeypatch.setattr(sysmod, "Path", _fake_path)
-    monkeypatch.setattr(
-        sysmod,
-        "run_cmd",
-        lambda cmd, **_k: commands.append(cmd) or _CmdResult(returncode=1, stdout=""),
-    )
-    monkeypatch.setattr(sysmod, "prompt_yes_no", lambda *_a, **_k: False)
-
-    ok = sysmod.install_systemd_service(str(install_dir), str(tmp_path / "cfg"), "svc-user")
-    assert ok is True
-
-    rendered = (unit_dir / "meshcore-packet-capture.service").read_text()
-    assert "User=svc-user" in rendered
-    assert "Group=svc-user" in rendered
-    assert "ExecStart=/opt/meshcore-packet-capture/venv/bin/python3 -m meshcore_packet_capture" in rendered
-    assert ["systemctl", "daemon-reload"] in commands
+    monkeypatch.setattr(sysmod, "run_cmd", run)
+    monkeypatch.setattr(sysmod, "check_service_health", lambda kind: calls.append(["health", kind]))
+    return install_dir, unit_dir / UNIT, calls
 
 
-def test_install_systemd_fallback_preserves_ble_service_behavior(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    install_dir = tmp_path / "install"
-    install_dir.mkdir(parents=True, exist_ok=True)
-    unit_dir = tmp_path / "etc" / "systemd" / "system"
-    unit_dir.mkdir(parents=True, exist_ok=True)
+def test_install_systemd_only_rewrites_user_group(systemd_install):
+    install_dir, unit, calls = systemd_install
+    assert sysmod.install_systemd_service(str(install_dir), "/etc", "svc-user")
+    expected = TEMPLATE.read_text().replace("User=meshcore-capture", "User=svc-user")
+    expected = expected.replace("Group=meshcore-capture", "Group=svc-user")
+    assert unit.read_text() == expected
+    assert calls == [["daemon-reload"]]
 
-    real_path = sysmod.Path
 
-    def _fake_path(value: str | Path) -> Path:
-        p = real_path(value)
-        if str(p).startswith("/etc/systemd/system/"):
-            return unit_dir / p.name
-        return p
+def test_install_systemd_requires_template(systemd_install):
+    install_dir, unit, calls = systemd_install
+    (install_dir / UNIT).unlink()
+    with pytest.raises(FileNotFoundError):
+        sysmod.install_systemd_service(str(install_dir), "/etc", "svc-user")
+    assert not unit.exists()
+    assert calls == []
 
-    monkeypatch.setattr(sysmod, "Path", _fake_path)
-    monkeypatch.setattr(sysmod, "run_cmd", lambda *_a, **_k: _CmdResult(returncode=1, stdout=""))
-    monkeypatch.setattr(sysmod, "prompt_yes_no", lambda *_a, **_k: False)
 
-    ok = sysmod.install_systemd_service(str(install_dir), str(tmp_path / "cfg"), "svc-user")
-    assert ok is True
+@pytest.mark.parametrize("active", [True, False])
+def test_systemd_restart_only_after_reload(systemd_install, monkeypatch, active):
+    install_dir, unit, calls = systemd_install
+    unit.write_text("old unit")
+    run = sysmod.run_cmd
 
-    rendered = (unit_dir / "meshcore-packet-capture.service").read_text()
-    assert "After=time-sync.target network-online.target bluetooth.target" in rendered
-    assert f"ExecStopPost={install_dir}/ble-disconnect.sh" in rendered
-    assert 'Environment="PATH=/usr/local/bin:/usr/bin:/bin"' in rendered
-    assert f"ReadWritePaths={install_dir} /var/lib/meshcore-packet-capture" in rendered
+    def run_update(cmd, **kwargs):
+        result = run(cmd, **kwargs)
+        if cmd[1] == "is-active":
+            result.returncode = 0 if active else 3
+        if cmd[1] == "daemon-reload":
+            assert "User=svc-user" in unit.read_text()
+        return result
+
+    monkeypatch.setattr(sysmod, "run_cmd", run_update)
+    assert sysmod.install_systemd_service(str(install_dir), "/etc", "svc-user", is_update=True, auto=True)
+    expected = [["is-active", UNIT], ["daemon-reload"]]
+    if active:
+        expected.extend([["restart", UNIT], ["health", "systemd"]])
+    assert calls == expected
+
+
+def test_failed_unit_write_leaves_process_running(systemd_install, monkeypatch):
+    install_dir, unit, calls = systemd_install
+    unit.write_text("old unit")
+
+    def fail_write(self, content):
+        raise OSError("write failed")
+
+    monkeypatch.setattr(Path, "write_text", fail_write)
+    with pytest.raises(OSError, match="write failed"):
+        sysmod.install_systemd_service(str(install_dir), "/etc", "svc-user", is_update=True)
+    assert calls == [["is-active", UNIT]]
+
+
+def test_failed_reload_leaves_process_running(systemd_install, monkeypatch):
+    install_dir, unit, calls = systemd_install
+    unit.write_text("old unit")
+    run = sysmod.run_cmd
+
+    def fail_reload(cmd, **kwargs):
+        result = run(cmd, **kwargs)
+        if cmd[1] == "daemon-reload":
+            raise subprocess.CalledProcessError(1, cmd)
+        return result
+
+    monkeypatch.setattr(sysmod, "run_cmd", fail_reload)
+    with pytest.raises(subprocess.CalledProcessError):
+        sysmod.install_systemd_service(str(install_dir), "/etc", "svc-user", is_update=True)
+    assert calls == [["is-active", UNIT], ["daemon-reload"]]
 
 
 def test_create_system_user_adds_serial_and_bluetooth_groups(

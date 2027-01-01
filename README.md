@@ -139,9 +139,11 @@ overrides TOML. The capture process creates the state directory when saving stat
 The working directory is the user's home, or the selected checkout when
 `MESHCORE_PACKETCAPTURE_ENV_DIR` is set. Relative XDG directory values are ignored.
 The unit uses a private `/tmp`, an owner-only umask, and `NoNewPrivileges=true`.
-It restricts changes to kernel tunables and the hostname. The home directory
-stays visible so the service can read configuration, run its interpreter, and
-create its state directory on first save. Serial devices and Bluetooth stay reachable.
+It also requests restrictions on kernel tunables and the hostname. Sandboxing in
+user services is best-effort: systemd may skip parts of it, depending on its
+version and the system's namespace policy. The home directory stays visible so the
+service can read configuration, run its interpreter, and create its state directory
+on first save. Serial devices and Bluetooth stay reachable.
 Generated services without a checkout pass `--no-env-files`, so unrelated
 `~/.env` and `~/.env.local` cannot redirect their config or supply runtime settings.
 To use legacy env files, explicitly select their directory with

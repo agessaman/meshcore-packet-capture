@@ -114,20 +114,18 @@ def render_user_unit(args: argparse.Namespace) -> str:
         'RestartSec=10',
         # Home stays visible so config, the interpreter, and first-save state
         # creation keep working. PrivateDevices would hide serial nodes.
+        # Avoid directives that drop capabilities from the bounding set.
+        # A user manager may lack CAP_SETPCAP and fail before launching Python.
         'UMask=0077',
         'NoNewPrivileges=true',
         'PrivateTmp=true',
         'ProtectKernelTunables=true',
-        'ProtectKernelModules=true',
-        'ProtectKernelLogs=true',
         'ProtectControlGroups=true',
-        'ProtectClock=true',
         'ProtectHostname=true',
         'RestrictSUIDSGID=true',
         'LockPersonality=true',
         'RestrictRealtime=true',
         'RemoveIPC=true',
-        'CapabilityBoundingSet=',
         'SystemCallArchitectures=native',
         '',
         '[Install]',

@@ -116,16 +116,12 @@ def test_user_unit_sandbox_keeps_home_and_devices():
     for line in (
         'UMask=0077',
         'ProtectKernelTunables=true',
-        'ProtectKernelModules=true',
-        'ProtectKernelLogs=true',
         'ProtectControlGroups=true',
-        'ProtectClock=true',
         'ProtectHostname=true',
         'RestrictSUIDSGID=true',
         'LockPersonality=true',
         'RestrictRealtime=true',
         'RemoveIPC=true',
-        'CapabilityBoundingSet=',
         'SystemCallArchitectures=native',
     ):
         assert line in unit.splitlines()
@@ -135,6 +131,14 @@ def test_user_unit_sandbox_keeps_home_and_devices():
                       'MemoryDenyWriteExecute=', 'SystemCallFilter=',
                       'BindPaths=', 'BindReadOnlyPaths='):
         assert forbidden not in unit
+
+
+@pytest.mark.parametrize('directive', [
+    'CapabilityBoundingSet', 'ProtectKernelModules', 'ProtectKernelLogs', 'ProtectClock',
+])
+def test_user_unit_does_not_require_capability_drops(directive):
+    settings = _unit_settings(render_user_unit(_args()))
+    assert directive not in settings['Service']
 
 
 @pytest.mark.parametrize('variable', ['PACKETCAPTURE_CONFIG_DIR', 'MESHCORE_PACKETCAPTURE_ENV_DIR',

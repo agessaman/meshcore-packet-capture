@@ -1,0 +1,15 @@
+{
+  "all": {
+    "Type": "exec",
+    "Restart": "always",
+    "RestartSec": 10,
+    "NoNewPrivileges": true,
+    "PrivateTmp": true
+  },
+  "system": {
+    "ProtectSystem": "strict",
+    "ProtectHome": true
+  },
+  "after": ["network-online.target", "time-sync.target", "bluetooth.target"],
+  "wants": ["network-online.target", "time-sync.target"]
+}

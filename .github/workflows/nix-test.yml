@@ -2,16 +2,18 @@ name: Test Nix Flake
 
 on:
   push:
-    branches: [ main, develop ]
+    branches: [ main, dev, develop ]
     paths:
       - 'flake.nix'
       - 'nix/**'
+      - 'tests/systemd_shared.json'
       - '.github/workflows/nix-test.yml'
   pull_request:
-    branches: [ main ]
+    branches: [ main, dev ]
     paths:
       - 'flake.nix'
       - 'nix/**'
+      - 'tests/systemd_shared.json'
       - '.github/workflows/nix-test.yml'
   workflow_dispatch:
 
@@ -98,7 +100,7 @@ jobs:
               lib.isFunction nixosModule
           ' --strict
 
-      - name: Test module with minimal configuration
+      - name: Check shared systemd settings with a minimal configuration
         run: |
           nix-instantiate --eval -E '
             let
@@ -112,6 +114,7 @@ jobs:
                   {
                     services.meshcore-packet-capture = {
                       enable = true;
+                      package = pkgs.writeShellScriptBin "meshcore-packet-capture" "exit 0";
                       connectionType = "ble";
                       mqtt1 = {
                         enabled = true;
@@ -122,8 +125,15 @@ jobs:
                   }
                 ];
               };
+              svc = eval.config.systemd.services.meshcore-packet-capture;
+              shared = builtins.fromJSON (builtins.readFile ./tests/systemd_shared.json);
+              expected = shared.all // shared.system;
             in
-              eval.config.services.meshcore-packet-capture.enable
+              assert builtins.intersectAttrs expected svc.serviceConfig == expected;
+              assert lib.all (target: builtins.elem target svc.after) shared.after;
+              assert lib.all (target: builtins.elem target svc.wants) shared.wants;
+              assert builtins.elem pkgs.bluez svc.path;
+              true
           ' --strict
 
       - name: Test module with all options

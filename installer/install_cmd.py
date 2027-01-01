@@ -32,11 +32,13 @@ from .system import (
     download_repo_archive,
     install_docker_service,
     install_launchd_service,
+    install_service_files,
     install_systemd_service,
     pip_install_project,
     prompt_service_user,
     run_cmd,
     set_permissions,
+    stage_service_files,
 )
 from .ui import (
     print_error,
@@ -79,6 +81,7 @@ def _do_install(ctx: InstallerContext, tmp_dir: str) -> None:
         print_error("Repository missing package (expected src/meshcore_packet_capture/__init__.py)")
         raise SystemExit(1)
     ctx.script_version = extract_version_from_file(ver_src)
+    stage_service_files(repo_dir, tmp_dir)
 
     print_header(f"MeshCore Packet Capture Installer v{ctx.script_version}")
     print()
@@ -208,26 +211,9 @@ def _do_install(ctx: InstallerContext, tmp_dir: str) -> None:
     shutil.copytree(src_from, src_tmp)
     shutil.copy2(os.path.join(repo_dir, "config.toml.example"), os.path.join(tmp_dir, "config.toml.example"))
     shutil.copy2(os.path.join(repo_dir, "uninstall.sh"), os.path.join(tmp_dir, "uninstall.sh"))
-    ble_disc_src = os.path.join(repo_dir, "packaging", "systemd", "ble-disconnect.sh")
-    if os.path.isfile(ble_disc_src):
-        shutil.copy2(ble_disc_src, os.path.join(tmp_dir, "ble-disconnect.sh"))
     req_src = os.path.join(repo_dir, "requirements.txt")
     if os.path.isfile(req_src):
         shutil.copy2(req_src, os.path.join(tmp_dir, "requirements.txt"))
-
-    for svc_name in ("meshcore-packet-capture.service", "com.meshcore.meshcore_packet_capture.plist"):
-        copied = False
-        for candidate in (
-            os.path.join(repo_dir, "packaging", "systemd", svc_name),
-            os.path.join(repo_dir, "packaging", "launchd", svc_name),
-            os.path.join(repo_dir, svc_name),
-        ):
-            if os.path.isfile(candidate):
-                shutil.copy2(candidate, os.path.join(tmp_dir, svc_name))
-                copied = True
-                break
-        if not copied:
-            print_warning(f"Service template not found: {svc_name}")
 
     print_success("Files ready")
 
@@ -256,15 +242,8 @@ def _do_install(ctx: InstallerContext, tmp_dir: str) -> None:
             shutil.rmtree(presets_dest)
         shutil.copytree(presets_src, presets_dest)
     shutil.copy2(os.path.join(tmp_dir, "uninstall.sh"), f"{ctx.install_dir}/")
-    for f in ("meshcore-packet-capture.service", "com.meshcore.meshcore_packet_capture.plist"):
-        src = os.path.join(tmp_dir, f)
-        if os.path.exists(src):
-            shutil.copy2(src, f"{ctx.install_dir}/")
     os.chmod(f"{ctx.install_dir}/uninstall.sh", 0o755)
-    ble_disc_tmp = os.path.join(tmp_dir, "ble-disconnect.sh")
-    if os.path.isfile(ble_disc_tmp):
-        shutil.copy2(ble_disc_tmp, f"{ctx.install_dir}/")
-        os.chmod(f"{ctx.install_dir}/ble-disconnect.sh", 0o755)
+    install_service_files(tmp_dir, ctx.install_dir)
 
     # Install base config
     shutil.copy2(os.path.join(tmp_dir, "config.toml.example"), f"{ctx.config_dir}/config.toml")

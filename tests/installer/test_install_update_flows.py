@@ -2,13 +2,16 @@
 from __future__ import annotations
 
 import subprocess
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
 
 from installer import InstallerContext
+from installer import __main__ as cli
 from installer import install_cmd as ic
+from installer import system as sysmod
 from installer import update_cmd as uc
 
 
@@ -34,6 +37,40 @@ def _write_repo_fixture(repo: Path) -> None:
     (repo / "packaging" / "systemd" / "ble-disconnect.sh").write_text("#!/bin/bash\nexit 0\n")
     (repo / "packaging" / "launchd").mkdir(parents=True, exist_ok=True)
     (repo / "packaging" / "launchd" / "com.meshcore.meshcore_packet_capture.plist").write_text("<plist/>")
+
+
+@pytest.mark.parametrize("command", ["install", "update"])
+@pytest.mark.parametrize("missing", ["meshcore-packet-capture.service", "ble-disconnect.sh"])
+def test_incomplete_archive_aborts_before_installation(monkeypatch, tmp_path, capsys, command, missing):
+    repo = tmp_path / "repo"
+    _write_repo_fixture(repo)
+    # Neither a file at the archive root nor an older installed copy should suffice.
+    (repo / "packaging" / "systemd" / missing).rename(repo / missing)
+    install_dir = tmp_path / "install"
+    if command == "update":
+        install_dir.mkdir()
+        (install_dir / "packet_capture.py").touch()
+        (install_dir / missing).write_text("previous version")
+    ctx = InstallerContext(local_install=str(repo), install_dir=str(install_dir),
+                           config_dir=str(tmp_path / "config"))
+    monkeypatch.setattr(sys, "argv", ["installer", command])
+    monkeypatch.setenv("INSTALL_REF", "dev")
+    monkeypatch.setattr(cli, "require_root", lambda: None)
+    monkeypatch.setattr(cli, "InstallerContext", lambda **kwargs: ctx)
+    monkeypatch.setattr(ic, "run_migrate", lambda *_: pytest.fail("unexpected migration"))
+    monkeypatch.setattr(uc, "detect_system_type", lambda *_: pytest.fail("unexpected service check"))
+
+    with pytest.raises(SystemExit) as exc:
+        cli.main()
+    assert exc.value.code == 1
+    output = capsys.readouterr()
+    assert missing in output.err
+    assert "Update Complete!" not in output.out
+    if command == "update":
+        assert (install_dir / missing).read_text() == "previous version"
+        assert not (install_dir / "src").exists()
+    else:
+        assert not install_dir.exists()
 
 
 def test_do_install_local_copy_and_pip_install(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -158,7 +195,8 @@ def test_run_update_timeout_still_continues_with_existing_venv(
     assert updates == [str(install_dir)]
 
 
-def test_do_update_non_docker_reinstalls_package(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+@pytest.fixture
+def local_update(monkeypatch, tmp_path):
     repo = tmp_path / "repo"
     _write_repo_fixture(repo)
 
@@ -178,28 +216,50 @@ def test_do_update_non_docker_reinstalls_package(monkeypatch: pytest.MonkeyPatch
 
     pip_calls: list[tuple[str, bool]] = []
 
-    monkeypatch.setattr(uc.platform, "system", lambda: "Darwin")
-    monkeypatch.setattr(uc, "detect_system_type", lambda *_a, **_k: "manual")
+    monkeypatch.setattr(uc.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(uc, "detect_service_user", lambda ctx: ctx.svc_user)
+    monkeypatch.setattr(uc, "create_system_user", lambda *_: None)
     monkeypatch.setattr(uc, "create_venv", lambda *_a, **_k: None)
     monkeypatch.setattr(uc, "cleanup_legacy_nvm", lambda *_a, **_k: None)
     monkeypatch.setattr(uc, "pip_install_project", lambda d, upgrade=False: pip_calls.append((d, upgrade)))
     monkeypatch.setattr(uc, "migrate_user_config_filename", lambda *_a, **_k: user_toml)
     monkeypatch.setattr(uc, "create_version_info", lambda *_a, **_k: None)
     monkeypatch.setattr(uc, "set_permissions", lambda *_a, **_k: None)
-    monkeypatch.setattr(uc, "install_systemd_service", lambda *_a, **_k: True)
     monkeypatch.setattr(uc, "prompt_yes_no", lambda *_a, **_k: False)
     monkeypatch.setattr(uc, "configure_mqtt_brokers", lambda *_a, **_k: None)
     monkeypatch.setattr(uc, "update_owner_info", lambda *_a, **_k: None)
     monkeypatch.setattr(uc, "token_preset_brokers", lambda *_a, **_k: False)
-    monkeypatch.setattr(uc, "_print_update_summary", lambda *_a, **_k: None)
     monkeypatch.setattr(uc, "run_cmd", lambda *_a, **_k: _CmdResult(returncode=0, stdout=""))
 
     work_tmp = tmp_path / "tmp"
     work_tmp.mkdir(parents=True, exist_ok=True)
-    uc._do_update(ctx, str(work_tmp))
+    return ctx, str(work_tmp), pip_calls
 
+
+def test_do_update_non_docker_reinstalls_package(monkeypatch, local_update):
+    ctx, work_tmp, pip_calls = local_update
+    monkeypatch.setattr(uc, "detect_system_type", lambda _: "manual")
+    uc._do_update(ctx, work_tmp)
+
+    install_dir = Path(ctx.install_dir)
     assert (install_dir / "src" / "meshcore_packet_capture" / "__init__.py").exists()
     ble_disconnect = install_dir / "ble-disconnect.sh"
     assert ble_disconnect.exists()
     assert ble_disconnect.stat().st_mode & 0o111
     assert pip_calls == [(str(install_dir), True)]
+
+
+def test_unit_write_failure_aborts_update(monkeypatch, local_update, tmp_path, capsys):
+    ctx, work_tmp, _ = local_update
+    monkeypatch.setattr(uc, "detect_system_type", lambda _: "systemd")
+    monkeypatch.setattr(sysmod, "_SYSTEMD_DIR", tmp_path / "missing-systemd-dir")
+    monkeypatch.setattr(sysmod, "run_cmd", lambda *_a, **_k: pytest.fail("unexpected systemctl"))
+    monkeypatch.setattr(sys, "argv", ["installer", "update"])
+    monkeypatch.setattr(cli, "_dispatch", lambda args: uc._do_update(ctx, work_tmp))
+
+    with pytest.raises(SystemExit) as exc:
+        cli.main()
+    assert exc.value.code == 1
+    output = capsys.readouterr()
+    assert "meshcore-packet-capture.service" in output.err
+    assert "Update Complete!" not in output.out
